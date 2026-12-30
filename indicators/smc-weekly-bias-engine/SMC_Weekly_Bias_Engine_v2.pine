@@ -1,0 +1,350 @@
+//@version=6
+indicator("SMC Weekly Bias Engine v2.0", shorttitle="SMC Weekly Bias v2", overlay=true, max_labels_count=500, max_lines_count=500)
+
+//==============================================================================
+// SMC WEEKLY BIAS ENGINE v2.0
+// Analysis-only indicator. It does NOT place orders or generate entry signals.
+//
+// Core behaviour:
+// 1) At each new broker-defined weekly candle, snapshot completed M/W/D
+//    structure readings and lock the resulting weekly bias until next week.
+// 2) Mark broker-week boundaries and label each historical week.
+// 3) Keep broker weekly open and Monday daily open as separate references.
+// 4) Show historical prior-period levels as faded steplines and overlay the
+//    active period's levels with brighter horizontal lines.
+//
+// Structure proxy retained from v1:
+// Bullish = latest confirmed swing high > prior swing high AND latest swing
+//           low > prior swing low.
+// Bearish = latest confirmed swing high < prior swing high AND latest swing
+//           low < prior swing low.
+// Neutral = mixed or insufficient confirmed pivots.
+// This is a structure-based bias opinion, not a complete ICT liquidity model.
+//==============================================================================
+
+//------------------------------------------------------------------------------
+// 1. INPUTS
+//------------------------------------------------------------------------------
+string GROUP_BIAS = "1. Bias engine"
+int monthlyPivotLen = input.int(1, "Monthly swing pivot legs", minval=1, maxval=10, group=GROUP_BIAS,
+     tooltip="A monthly pivot is confirmed only after this many completed monthly bars to its right.")
+int weeklyPivotLen = input.int(2, "Weekly swing pivot legs", minval=1, maxval=10, group=GROUP_BIAS)
+int dailyPivotLen = input.int(3, "Daily swing pivot legs", minval=1, maxval=20, group=GROUP_BIAS)
+int monthlyWeight = input.int(1, "Monthly weight", minval=0, maxval=5, group=GROUP_BIAS)
+int weeklyWeight = input.int(2, "Weekly weight", minval=0, maxval=5, group=GROUP_BIAS)
+int dailyWeight = input.int(1, "Daily weight", minval=0, maxval=5, group=GROUP_BIAS)
+int minScore = input.int(2, "Minimum absolute score", minval=1, maxval=15, group=GROUP_BIAS,
+     tooltip="A bullish/bearish opinion also requires the weekly structure to agree with the final direction.")
+
+string GROUP_WEEK = "2. Week definition and weekly display"
+bool showWeekSeparators = input.bool(true, "Show broker-week separators", group=GROUP_WEEK)
+bool showWeekLabels = input.bool(true, "Show one label per historical week", group=GROUP_WEEK)
+bool showWeekTint = input.bool(true, "Tint chart by locked weekly bias", group=GROUP_WEEK)
+int weekTintTransparency = input.int(95, "Weekly background transparency", minval=85, maxval=100, group=GROUP_WEEK)
+
+string GROUP_LEVELS = "3. Liquidity reference levels"
+bool showHistoricalLevels = input.bool(true, "Show faded historical reference levels", group=GROUP_LEVELS)
+bool showMonthlyLevels = input.bool(true, "Previous month high/low (PMH/PML)", group=GROUP_LEVELS)
+bool showWeeklyLevels = input.bool(true, "Previous week high/low (PWH/PWL)", group=GROUP_LEVELS)
+bool showDailyLevels = input.bool(true, "Previous day high/low (PDH/PDL)", group=GROUP_LEVELS)
+bool showWeeklyOpen = input.bool(true, "Broker weekly open", group=GROUP_LEVELS)
+bool showMondayOpen = input.bool(true, "Separate Monday open", group=GROUP_LEVELS)
+int historicalTransparency = input.int(88, "Historical level transparency", minval=65, maxval=100, group=GROUP_LEVELS)
+
+string GROUP_DASH = "4. Dashboard"
+bool showDashboard = input.bool(true, "Show dashboard", group=GROUP_DASH)
+string dashboardPosition = input.string("Top Right", "Dashboard position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=GROUP_DASH)
+string dashboardTextSize = input.string("Small", "Dashboard text size", options=["Tiny", "Small", "Normal"], group=GROUP_DASH)
+
+string GROUP_ALERTS = "5. Alerts"
+bool enableNewWeekAlert = input.bool(true, "Alert when a new weekly bias is locked", group=GROUP_ALERTS)
+bool enableMondayOpenAlert = input.bool(false, "Alert when Monday open becomes available", group=GROUP_ALERTS)
+
+//------------------------------------------------------------------------------
+// 2. HELPER FUNCTIONS
+//------------------------------------------------------------------------------
+f_structureDirection(simple int _pivotLen) =>
+    float newPivotHigh = ta.pivothigh(high, _pivotLen, _pivotLen)
+    float newPivotLow = ta.pivotlow(low, _pivotLen, _pivotLen)
+
+    var float latestPivotHigh = na
+    var float priorPivotHigh = na
+    var float latestPivotLow = na
+    var float priorPivotLow = na
+
+    if not na(newPivotHigh)
+        priorPivotHigh := latestPivotHigh
+        latestPivotHigh := newPivotHigh
+
+    if not na(newPivotLow)
+        priorPivotLow := latestPivotLow
+        latestPivotLow := newPivotLow
+
+    bool enoughPivots = not na(latestPivotHigh) and not na(priorPivotHigh) and not na(latestPivotLow) and not na(priorPivotLow)
+    bool isBullish = enoughPivots and latestPivotHigh > priorPivotHigh and latestPivotLow > priorPivotLow
+    bool isBearish = enoughPivots and latestPivotHigh < priorPivotHigh and latestPivotLow < priorPivotLow
+    int direction = isBullish ? 1 : isBearish ? -1 : 0
+
+    // Return only the last completed HTF bar's structure state.
+    direction[1]
+
+f_directionText(int _direction) =>
+    _direction == 1 ? "BULLISH" : _direction == -1 ? "BEARISH" : "NEUTRAL"
+
+f_directionColor(int _direction) =>
+    _direction == 1 ? color.lime : _direction == -1 ? color.red : color.silver
+
+f_biasText(int _bias) =>
+    _bias == 1 ? "BULLISH WEEK" : _bias == -1 ? "BEARISH WEEK" : "NEUTRAL WEEK"
+
+f_biasColor(int _bias) =>
+    _bias == 1 ? color.rgb(20, 125, 65) : _bias == -1 ? color.rgb(165, 45, 50) : color.rgb(90, 96, 106)
+
+f_price(float _price) =>
+    na(_price) ? "n/a" : str.tostring(_price, format.mintick)
+
+f_date(int _timestamp, string _format) =>
+    na(_timestamp) ? "n/a" : str.format_time(_timestamp, _format, syminfo.timezone)
+
+f_dashboardPosition() =>
+    dashboardPosition == "Top Left" ? position.top_left : dashboardPosition == "Bottom Right" ? position.bottom_right : dashboardPosition == "Bottom Left" ? position.bottom_left : position.top_right
+
+f_dashboardTextSize() =>
+    dashboardTextSize == "Tiny" ? size.tiny : dashboardTextSize == "Normal" ? size.normal : size.small
+
+// Update one current-period horizontal reference line. Historical versions of
+// these levels are supplied by faded plots; these objects highlight only the
+// currently active period's level.
+f_updateActiveLine(line _lineId, bool _enabled, int _startTime, float _price, color _lineColor, int _width, string _style) =>
+    line result = _lineId
+    if _enabled and not na(_startTime) and not na(_price)
+        if na(result)
+            result := line.new(x1=_startTime, y1=_price, x2=time, y2=_price, xloc=xloc.bar_time, extend=extend.right, color=_lineColor, width=_width, style=_style)
+        else
+            line.set_xy1(result, _startTime, _price)
+            line.set_xy2(result, time, _price)
+            line.set_color(result, _lineColor)
+            line.set_width(result, _width)
+            line.set_style(result, _style)
+    else
+        if not na(result)
+            line.delete(result)
+            result := na
+    result
+
+// Monday reference data is read in the Daily context. The date is returned as
+// well as the open so a prior week's Monday open is not mistaken for this week.
+f_mondayData() =>
+    float latestMondayOpen = ta.valuewhen(dayofweek == dayofweek.monday, open, 0)
+    int latestMondayTime = ta.valuewhen(dayofweek == dayofweek.monday, time, 0)
+    [latestMondayOpen, latestMondayTime]
+
+//------------------------------------------------------------------------------
+// 3. HIGHER-TIMEFRAME DATA
+//------------------------------------------------------------------------------
+int monthlyDirection = request.security(syminfo.tickerid, "M", f_structureDirection(monthlyPivotLen), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+int weeklyDirection = request.security(syminfo.tickerid, "W", f_structureDirection(weeklyPivotLen), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+int dailyDirection = request.security(syminfo.tickerid, "D", f_structureDirection(dailyPivotLen), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+
+[previousMonthHigh, previousMonthLow] = request.security(syminfo.tickerid, "M", [high[1], low[1]], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+[previousWeekHigh, previousWeekLow, brokerWeeklyOpen] = request.security(syminfo.tickerid, "W", [high[1], low[1], open], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+[previousDayHigh, previousDayLow] = request.security(syminfo.tickerid, "D", [high[1], low[1]], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+[latestMondayOpen, latestMondayTime] = request.security(syminfo.tickerid, "D", f_mondayData(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+
+int brokerWeekStart = time("W")
+int brokerMonthStart = time("M")
+int brokerDayStart = time("D")
+bool newBrokerWeek = timeframe.change("W")
+bool newBrokerDay = timeframe.change("D")
+
+// A Monday open is valid only when its daily bar belongs to the current
+// broker-defined weekly candle. On Sunday, this remains unavailable until
+// the current week's Monday daily candle starts.
+float currentMondayOpen = not na(latestMondayTime) and latestMondayTime >= brokerWeekStart ? latestMondayOpen : na
+int currentMondayTime = not na(latestMondayTime) and latestMondayTime >= brokerWeekStart ? latestMondayTime : na
+
+//------------------------------------------------------------------------------
+// 4. LOCKED WEEKLY BIAS SNAPSHOT
+//------------------------------------------------------------------------------
+var int lockedMonthlyDirection = 0
+var int lockedWeeklyDirection = 0
+var int lockedDailyDirection = 0
+var int lockedBiasScore = 0
+var int lockedWeeklyBias = 0
+var int lockedWeekStartTime = na
+
+bool initialiseWeekSnapshot = barstate.isfirst or newBrokerWeek
+
+if initialiseWeekSnapshot
+    lockedMonthlyDirection := nz(monthlyDirection, 0)
+    lockedWeeklyDirection := nz(weeklyDirection, 0)
+    lockedDailyDirection := nz(dailyDirection, 0)
+    lockedBiasScore := lockedMonthlyDirection * monthlyWeight + lockedWeeklyDirection * weeklyWeight + lockedDailyDirection * dailyWeight
+    lockedWeeklyBias := lockedWeeklyDirection == 1 and lockedBiasScore >= minScore ? 1 : lockedWeeklyDirection == -1 and lockedBiasScore <= -minScore ? -1 : 0
+    lockedWeekStartTime := brokerWeekStart
+
+int totalWeight = monthlyWeight + weeklyWeight + dailyWeight
+string lockedBiasText = f_biasText(lockedWeeklyBias)
+color lockedBiasColor = f_biasColor(lockedWeeklyBias)
+string weekDateText = f_date(lockedWeekStartTime, "dd MMM yyyy")
+
+//------------------------------------------------------------------------------
+// 5. WEEKLY VISUALS: BACKGROUND, BOUNDARY, AND ONE LABEL PER WEEK
+//------------------------------------------------------------------------------
+color weeklyTint = lockedWeeklyBias == 1 ? color.new(color.green, weekTintTransparency) : lockedWeeklyBias == -1 ? color.new(color.red, weekTintTransparency) : color.new(color.gray, math.min(100, weekTintTransparency + 2))
+bgcolor(showWeekTint ? weeklyTint : na, title="Locked weekly bias background")
+
+if initialiseWeekSnapshot
+    if showWeekSeparators
+        line.new(x1=bar_index, y1=low, x2=bar_index, y2=high, xloc=xloc.bar_index, extend=extend.both, color=color.new(color.gray, 68), style=line.style_dotted, width=1)
+    if showWeekLabels
+        string labelDate = f_date(brokerWeekStart, "dd MMM")
+        string weekLabelText = "WEEK OF " + labelDate + "\n" + f_biasText(lockedWeeklyBias)
+        label.new(x=bar_index, y=high, text=weekLabelText, xloc=xloc.bar_index, yloc=yloc.abovebar, color=color.new(f_biasColor(lockedWeeklyBias), 8), style=label.style_label_down, textcolor=color.white, size=size.tiny)
+
+//------------------------------------------------------------------------------
+// 6. HISTORICAL LIQUIDITY LEVELS (FADED) + ACTIVE PERIOD LEVELS (BRIGHT)
+//------------------------------------------------------------------------------
+color monthHistoricalColor = color.new(color.purple, historicalTransparency)
+color weekHistoricalColor = color.new(color.orange, historicalTransparency)
+color dayHistoricalColor = color.new(color.aqua, historicalTransparency)
+color weeklyOpenHistoricalColor = color.new(color.yellow, historicalTransparency)
+color mondayOpenHistoricalColor = color.new(color.white, historicalTransparency)
+
+// These stepped plots preserve the entire loaded history without consuming a
+// separate drawing object for every daily/weekly/monthly reference level.
+plot(showHistoricalLevels and showMonthlyLevels ? previousMonthHigh : na, title="Historical PMH", color=monthHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showMonthlyLevels ? previousMonthLow : na, title="Historical PML", color=monthHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showWeeklyLevels ? previousWeekHigh : na, title="Historical PWH", color=weekHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showWeeklyLevels ? previousWeekLow : na, title="Historical PWL", color=weekHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showDailyLevels ? previousDayHigh : na, title="Historical PDH", color=dayHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showDailyLevels ? previousDayLow : na, title="Historical PDL", color=dayHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showWeeklyOpen ? brokerWeeklyOpen : na, title="Historical broker weekly open", color=weeklyOpenHistoricalColor, linewidth=1, style=plot.style_stepline)
+plot(showHistoricalLevels and showMondayOpen ? currentMondayOpen : na, title="Historical Monday open", color=mondayOpenHistoricalColor, linewidth=1, style=plot.style_stepline)
+
+// Bright horizontal overlays highlight the references active in the current
+// month, week, day, and Monday session. Older values remain faded above.
+var line activePMHLine = na
+var line activePMLLine = na
+var line activePWHLine = na
+var line activePWLLine = na
+var line activePDHLine = na
+var line activePDLLine = na
+var line activeWeeklyOpenLine = na
+var line activeMondayOpenLine = na
+
+if barstate.islast
+    activePMHLine := f_updateActiveLine(activePMHLine, showMonthlyLevels, brokerMonthStart, previousMonthHigh, color.rgb(150, 90, 220), 2, line.style_solid)
+    activePMLLine := f_updateActiveLine(activePMLLine, showMonthlyLevels, brokerMonthStart, previousMonthLow, color.rgb(150, 90, 220), 2, line.style_solid)
+    activePWHLine := f_updateActiveLine(activePWHLine, showWeeklyLevels, brokerWeekStart, previousWeekHigh, color.rgb(230, 135, 30), 3, line.style_solid)
+    activePWLLine := f_updateActiveLine(activePWLLine, showWeeklyLevels, brokerWeekStart, previousWeekLow, color.rgb(230, 135, 30), 3, line.style_solid)
+    activePDHLine := f_updateActiveLine(activePDHLine, showDailyLevels, brokerDayStart, previousDayHigh, color.rgb(20, 170, 190), 1, line.style_solid)
+    activePDLLine := f_updateActiveLine(activePDLLine, showDailyLevels, brokerDayStart, previousDayLow, color.rgb(20, 170, 190), 1, line.style_solid)
+    activeWeeklyOpenLine := f_updateActiveLine(activeWeeklyOpenLine, showWeeklyOpen, brokerWeekStart, brokerWeeklyOpen, color.rgb(235, 190, 35), 2, line.style_dashed)
+    activeMondayOpenLine := f_updateActiveLine(activeMondayOpenLine, showMondayOpen, currentMondayTime, currentMondayOpen, color.rgb(230, 230, 230), 1, line.style_dotted)
+
+//------------------------------------------------------------------------------
+// 7. DASHBOARD
+//------------------------------------------------------------------------------
+var table dashboard = table.new(f_dashboardPosition(), 4, 13, border_width=1, frame_color=color.new(color.gray, 55), border_color=color.new(color.gray, 75))
+
+if barstate.isfirst
+    table.merge_cells(dashboard, 0, 1, 3, 1)
+    table.merge_cells(dashboard, 0, 8, 3, 8)
+
+if showDashboard and barstate.islast
+    string txtSize = f_dashboardTextSize()
+    color headerBg = color.rgb(34, 45, 66)
+    color sectionBg = color.rgb(55, 65, 81)
+    color cellBg = color.new(color.black, 16)
+    color mutedText = color.silver
+    color scoreColor = lockedBiasScore > 0 ? color.lime : lockedBiasScore < 0 ? color.red : color.silver
+    string weeklyAlignment = lockedWeeklyBias == 0 ? "No bias" : lockedWeeklyDirection == lockedWeeklyBias ? "Agrees" : "No align"
+    string mondayOpenText = na(currentMondayOpen) ? "Not formed" : f_price(currentMondayOpen)
+
+    table.cell(dashboard, 0, 0, "SMC WEEKLY BIAS", text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+    table.cell(dashboard, 1, 0, syminfo.ticker, text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+    table.cell(dashboard, 2, 0, timeframe.period, text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+    table.cell(dashboard, 3, 0, "v2.0", text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 1, f_biasText(lockedWeeklyBias), text_color=color.white, bgcolor=lockedBiasColor, text_size=size.large)
+
+    table.cell(dashboard, 0, 2, "Week of", text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 2, weekDateText, text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 2, "Bias status", text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 2, "LOCKED", text_color=color.lime, bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 3, "TIMEFRAME", text_color=color.white, bgcolor=sectionBg, text_size=size.tiny)
+    table.cell(dashboard, 1, 3, "OPENING STRUCTURE", text_color=color.white, bgcolor=sectionBg, text_size=size.tiny)
+    table.cell(dashboard, 2, 3, "WEIGHT", text_color=color.white, bgcolor=sectionBg, text_size=size.tiny)
+    table.cell(dashboard, 3, 3, "VOTE", text_color=color.white, bgcolor=sectionBg, text_size=size.tiny)
+
+    table.cell(dashboard, 0, 4, "Monthly", text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 4, f_directionText(lockedMonthlyDirection), text_color=f_directionColor(lockedMonthlyDirection), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 4, str.tostring(monthlyWeight), text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 4, lockedMonthlyDirection == 1 ? "+" + str.tostring(monthlyWeight) : lockedMonthlyDirection == -1 ? "-" + str.tostring(monthlyWeight) : "0", text_color=f_directionColor(lockedMonthlyDirection), bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 5, "Weekly", text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 5, f_directionText(lockedWeeklyDirection), text_color=f_directionColor(lockedWeeklyDirection), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 5, str.tostring(weeklyWeight), text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 5, lockedWeeklyDirection == 1 ? "+" + str.tostring(weeklyWeight) : lockedWeeklyDirection == -1 ? "-" + str.tostring(weeklyWeight) : "0", text_color=f_directionColor(lockedWeeklyDirection), bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 6, "Daily", text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 6, f_directionText(lockedDailyDirection), text_color=f_directionColor(lockedDailyDirection), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 6, str.tostring(dailyWeight), text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 6, lockedDailyDirection == 1 ? "+" + str.tostring(dailyWeight) : lockedDailyDirection == -1 ? "-" + str.tostring(dailyWeight) : "0", text_color=f_directionColor(lockedDailyDirection), bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 7, "OPENING SCORE", text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+    table.cell(dashboard, 1, 7, (lockedBiasScore > 0 ? "+" : "") + str.tostring(lockedBiasScore) + " / " + str.tostring(totalWeight), text_color=scoreColor, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 7, "Weekly check", text_color=mutedText, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 7, weeklyAlignment, text_color=lockedWeeklyBias == 0 ? color.silver : color.lime, bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 8, "ACTIVE PERIOD REFERENCE LEVELS", text_color=color.white, bgcolor=headerBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 9, "PMH", text_color=color.rgb(190, 145, 245), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 9, f_price(previousMonthHigh), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 9, "PML", text_color=color.rgb(190, 145, 245), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 9, f_price(previousMonthLow), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 10, "PWH", text_color=color.rgb(245, 165, 75), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 10, f_price(previousWeekHigh), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 10, "PWL", text_color=color.rgb(245, 165, 75), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 10, f_price(previousWeekLow), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 11, "PDH", text_color=color.rgb(90, 205, 220), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 11, f_price(previousDayHigh), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 11, "PDL", text_color=color.rgb(90, 205, 220), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 11, f_price(previousDayLow), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+
+    table.cell(dashboard, 0, 12, "Weekly open", text_color=color.rgb(245, 210, 75), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 1, 12, f_price(brokerWeeklyOpen), text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 2, 12, "Monday open", text_color=color.rgb(225, 225, 225), bgcolor=cellBg, text_size=txtSize)
+    table.cell(dashboard, 3, 12, mondayOpenText, text_color=color.white, bgcolor=cellBg, text_size=txtSize)
+
+if not showDashboard and barstate.islast
+    table.clear(dashboard, 0, 0, 3, 12)
+
+//------------------------------------------------------------------------------
+// 8. ALERTS
+//------------------------------------------------------------------------------
+if enableNewWeekAlert and newBrokerWeek
+    string newWeekMessage = "SMC Weekly Bias v2 | " + syminfo.ticker + " | Week of " + f_date(brokerWeekStart, "dd MMM yyyy") + " | " + f_biasText(lockedWeeklyBias) + " | Monthly: " + f_directionText(lockedMonthlyDirection) + " | Weekly: " + f_directionText(lockedWeeklyDirection) + " | Daily: " + f_directionText(lockedDailyDirection) + " | Score: " + str.tostring(lockedBiasScore) + " / " + str.tostring(totalWeight) + " | Weekly open: " + f_price(brokerWeeklyOpen) + " | Monday open: " + f_price(currentMondayOpen)
+    alert(newWeekMessage, alert.freq_once_per_bar)
+
+bool mondayOpenJustFormed = not na(currentMondayTime) and (na(currentMondayTime[1]) or currentMondayTime != currentMondayTime[1])
+if enableMondayOpenAlert and mondayOpenJustFormed
+    alert("SMC Weekly Bias v2 | " + syminfo.ticker + " | Monday open established: " + f_price(currentMondayOpen) + " | Weekly bias remains: " + f_biasText(lockedWeeklyBias), alert.freq_once_per_bar)
+
+// Data Window values make historical inspection easier without adding more
+// visible plots to the chart.
+plot(lockedBiasScore, title="Locked weekly opening score", display=display.data_window)
+plot(lockedWeeklyBias, title="Locked weekly bias (1 bullish / 0 neutral / -1 bearish)", display=display.data_window)
+plot(lockedMonthlyDirection, title="Locked monthly structure", display=display.data_window)
+plot(lockedWeeklyDirection, title="Locked weekly structure", display=display.data_window)
+plot(lockedDailyDirection, title="Locked daily structure", display=display.data_window)
+
+//------------------------------------------------------------------------------
+// 9. TIMEFRAME GUARD
+//------------------------------------------------------------------------------
+if timeframe.in_seconds() > timeframe.in_seconds("1D")
+    runtime.error("Please use this indicator on a Daily chart or lower (recommended: 15m, 1H, or 4H). Weekly/monthly charts are not supported.")
